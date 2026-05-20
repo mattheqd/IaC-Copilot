@@ -26,3 +26,13 @@ resources:
     memory: 256Mi
 
 containerPort: 80
+
+# Container env vars. Each item: {name, value}.
+env: []
+
+# Optional health probes against the container's HTTP port.
+probes:
+  enabled: false
+  path: /
+  initialDelaySeconds: 5
+  periodSeconds: 10

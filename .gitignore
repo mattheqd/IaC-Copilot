@@ -24,6 +24,10 @@ rag/index/
 
 # Run artifacts (keep folder, ignore JSON outputs)
 runs/*.json
+runs/.tmp/
+
+# Agent-generated Dockerfiles dropped into project dirs
+**/.iac-copilot.Dockerfile
 
 # IDE / OS
 .vscode/

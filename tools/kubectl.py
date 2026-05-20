@@ -86,5 +86,11 @@ def kubectl_cluster_info() -> CommandResult:
     return run_command(["kubectl", "cluster-info"])
 
 
+def kubectl_cluster_reachable() -> bool:
+    """Return True if kubectl can talk to a cluster (context set and API up)."""
+    result = run_command(["kubectl", "cluster-info"], timeout=20)
+    return result.ok
+
+
 def kubectl_set_context(context_name: str) -> CommandResult:
     return run_command(["kubectl", "config", "use-context", context_name])

@@ -14,9 +14,12 @@ def helm_template(
     chart_path: str,
     namespace: str = "default",
     values: dict[str, str] | None = None,
+    values_files: list[str] | None = None,
 ) -> CommandResult:
     """Render the chart to plain YAML without touching the cluster."""
     cmd = ["helm", "template", release, chart_path, "--namespace", namespace]
+    for f in values_files or []:
+        cmd += ["-f", f]
     for k, v in (values or {}).items():
         cmd += ["--set", f"{k}={v}"]
     return run_command(cmd)
@@ -27,6 +30,7 @@ def helm_upgrade_install(
     chart_path: str,
     namespace: str = "default",
     values: dict[str, str] | None = None,
+    values_files: list[str] | None = None,
     create_namespace: bool = True,
     wait: bool = True,
     timeout: str = "180s",
@@ -40,13 +44,14 @@ def helm_upgrade_install(
         chart_path,
         "--namespace",
         namespace,
-        "--wait",
         f"--timeout={timeout}",
     ]
+    if wait:
+        cmd.append("--wait")
     if create_namespace:
         cmd.append("--create-namespace")
-    if not wait:
-        cmd.remove("--wait")
+    for f in values_files or []:
+        cmd += ["-f", f]
     for k, v in (values or {}).items():
         cmd += ["--set", f"{k}={v}"]
     return run_command(cmd, timeout=600)

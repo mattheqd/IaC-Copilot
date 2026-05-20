@@ -1,0 +1,27 @@
+# Example stack manifest consumed by `python main.py --manifest examples/deploy.yaml`.
+# Paths are relative to this file's directory.
+namespace: iac-copilot-apps
+
+apps:
+  - name: backend
+    role: api
+    path: ./backend
+    container_port: 3000
+    service_port: 3000
+    env:
+      - name: APP_NAME
+        value: iac-copilot-backend
+      - name: PORT
+        value: "3000"
+
+  - name: frontend
+    role: web
+    path: ./frontend
+    container_port: 80
+    service_port: 80
+    # BACKEND_HOST/PORT are read by nginx in the frontend image to proxy /api.
+    env:
+      - name: BACKEND_HOST
+        value: backend
+      - name: BACKEND_PORT
+        value: "3000"

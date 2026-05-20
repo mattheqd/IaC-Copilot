@@ -15,6 +15,7 @@ tiktoken>=0.8.0
 # Schemas / config
 pydantic>=2.9.0
 python-dotenv>=1.0.1
+PyYAML>=6.0.1
 
 # CLI / pretty output
 rich>=13.9.0

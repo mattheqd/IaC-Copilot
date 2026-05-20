@@ -1,8 +1,14 @@
 """LangGraph node implementations.
 
 Each node is a pure-ish function: it reads from ``state``, runs side effects
-(shelling out to terraform/helm/kubectl), and returns a *partial* state
-update. LangGraph merges those updates into the canonical state.
+(shelling out to terraform/helm/kubectl/docker), and returns a *partial*
+state update. LangGraph merges those updates into the canonical state.
+
+Both pipeline modes share the same downstream nodes by normalizing every
+deploy into a ``deploy_plan`` with an ``apps`` list:
+
+- ``image`` mode: parse_intent fills a one-app plan immediately.
+- ``stack`` mode: discover_and_plan + build_images run before deploy.
 """
 
 from __future__ import annotations
@@ -10,16 +16,29 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+try:
+    import yaml  # type: ignore
+except Exception:
+    yaml = None
+
 from evals.checks import build_eval_report
 from rag.retriever import Retriever
+from tools.docker_tools import (
+    docker_build,
+    ensure_dockerfile,
+    kind_load_image,
+    split_image_ref,
+)
 from tools.helm import helm_lint, helm_template, helm_upgrade_install
 from tools.kubectl import (
     kubectl_apply_dry_run,
     kubectl_cluster_info,
+    kubectl_cluster_reachable,
     kubectl_get_endpoints,
     kubectl_get_pods,
     kubectl_get_service,
@@ -29,6 +48,12 @@ from tools.kubectl import (
 from tools.shell import CommandResult
 from tools.terraform import tf_apply, tf_fmt, tf_init, tf_plan, tf_validate
 
+from .discovery import (
+    AppSpec,
+    discover_app,
+    discover_from_manifest,
+    finalize_plan,
+)
 from .prompts import (
     INTENT_PARSER_SYSTEM,
     INTENT_PARSER_USER,
@@ -44,8 +69,15 @@ from .state import AgentState
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 TERRAFORM_DIR = PROJECT_ROOT / "infra" / "kind"
 CHART_DIR = PROJECT_ROOT / "charts" / "sample-app"
+TMP_ROOT = PROJECT_ROOT / "runs" / ".tmp"
 
 _NAME_RE = re.compile(r"[^a-z0-9-]+")
+
+_KNOWN_IMAGE_TAGS: dict[str, str] = {
+    "nginx": "1.27",
+    "redis": "7",
+    "postgres": "16",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -81,14 +113,13 @@ def _stage(name: str, status: str, detail: str = "") -> dict:
 
 
 def _slugify(s: str) -> str:
-    s = s.lower().strip()
+    s = (s or "").lower().strip()
     s = _NAME_RE.sub("-", s)
     s = s.strip("-")
     return s or "app"
 
 
 def _llm_client():
-    """Return a ``langchain_openai.ChatOpenAI`` instance, or None if unavailable."""
     if not os.getenv("OPENAI_API_KEY"):
         return None
     try:
@@ -104,16 +135,100 @@ def _llm_client():
         return None
 
 
+def _run_tmp_dir(state: AgentState) -> Path:
+    run_id = state.get("run_id") or "run"
+    p = TMP_ROOT / run_id
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _write_values_file(tmp_dir: Path, app: dict) -> Path:
+    """Render per-app values.yaml that the chart consumes via ``-f``."""
+    repo, tag = split_image_ref(app["image"])
+    values = {
+        "replicaCount": int(app.get("replicas", 1) or 1),
+        "image": {"repository": repo, "tag": tag, "pullPolicy": "IfNotPresent"},
+        "fullnameOverride": app["name"],
+        "service": {
+            "type": "ClusterIP",
+            "port": int(app["service_port"]),
+            "targetPort": int(app["container_port"]),
+        },
+        "containerPort": int(app["container_port"]),
+        "env": app.get("env") or [],
+    }
+    path = tmp_dir / f"values-{app['name']}.yaml"
+    if yaml is not None:
+        path.write_text(yaml.safe_dump(values, sort_keys=False), encoding="utf-8")
+    else:
+        # Fallback: JSON is valid YAML.
+        path.write_text(json.dumps(values), encoding="utf-8")
+    return path
+
+
 # ---------------------------------------------------------------------------
-# Node: parse_intent
+# Intent helpers
 # ---------------------------------------------------------------------------
+
+
+_STACK_HINTS = (
+    "stack",
+    "fullstack",
+    "backend",
+    "frontend",
+    "node + react",
+    "node and react",
+    "react app and",
+)
+
+_PATH_PAIR_RE = re.compile(
+    r"\b(backend|frontend|api|web|ui|client|server)\s*[=:]\s*([./\w\\-]+)",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_stack(text: str) -> bool:
+    t = text.lower()
+    if "--manifest" in t or t.endswith(".yaml") or t.endswith(".yml"):
+        return True
+    if any(h in t for h in _STACK_HINTS) and (
+        "/" in t or "\\" in t or "manifest" in t or "deploy.yaml" in t
+    ):
+        return True
+    return bool(_PATH_PAIR_RE.search(text))
+
+
+def _stack_apps_from_text(text: str) -> list[dict[str, Any]]:
+    apps: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for m in _PATH_PAIR_RE.finditer(text):
+        role_word = m.group(1).lower()
+        path = m.group(2)
+        role = "api" if role_word in ("backend", "api", "server") else "web"
+        name = "backend" if role == "api" else "frontend"
+        if name in seen:
+            continue
+        seen.add(name)
+        apps.append({"name": name, "role": role, "path": path})
+    return apps
 
 
 def _rule_based_parse(intent: str) -> dict[str, Any]:
-    """Cheap, deterministic fallback when no LLM is configured."""
     text = intent.lower()
 
-    # action
+    # Stack mode by content?
+    if _looks_like_stack(intent):
+        apps = _stack_apps_from_text(intent)
+        manifest_match = re.search(r"([\w./\\-]+\.ya?ml)", intent)
+        return {
+            "deploy_mode": "stack",
+            "action": "deploy",
+            "namespace": os.getenv("K8S_NAMESPACE", "iac-copilot-apps"),
+            "apps": apps,
+            "manifest_path": manifest_match.group(1) if manifest_match else None,
+        }
+
+    # Image mode
     action = "deploy"
     for verb in ("delete", "remove", "uninstall"):
         if verb in text:
@@ -124,7 +239,6 @@ def _rule_based_parse(intent: str) -> dict[str, Any]:
             action = "update"
             break
 
-    # known images we recognise out of the box
     known = {
         "nginx": ("nginx", "1.27"),
         "redis": ("redis", "7"),
@@ -132,17 +246,12 @@ def _rule_based_parse(intent: str) -> dict[str, Any]:
         "httpbin": ("kennethreitz/httpbin", "latest"),
         "hello-world": ("nginxdemos/hello", "latest"),
     }
-    image_repo = "nginx"
-    image_tag = "1.27"
-    app_name = "nginx"
+    image_repo, image_tag, app_name = "nginx", "1.27", "nginx"
     for key, (repo, tag) in known.items():
         if key in text:
-            image_repo = repo
-            image_tag = tag
-            app_name = key
+            image_repo, image_tag, app_name = repo, tag, key
             break
 
-    # explicit image override: "image=foo/bar:1.2"
     m = re.search(r"image[=:]\s*([\w./-]+)(?::([\w.-]+))?", text)
     if m:
         image_repo = m.group(1)
@@ -150,6 +259,7 @@ def _rule_based_parse(intent: str) -> dict[str, Any]:
         app_name = _slugify(image_repo.split("/")[-1])
 
     return {
+        "deploy_mode": "image",
         "action": action,
         "app_name": _slugify(app_name),
         "image_repo": image_repo,
@@ -159,13 +269,65 @@ def _rule_based_parse(intent: str) -> dict[str, Any]:
     }
 
 
+def _image_mode_plan(parsed: dict[str, Any], run_id: str) -> dict[str, Any]:
+    repo = str(parsed.get("image_repo", "nginx"))
+    repo_base = repo.split("/")[-1]
+    tag = str(parsed.get("image_tag") or "latest")
+    if tag in ("latest", "") and repo_base in _KNOWN_IMAGE_TAGS:
+        tag = _KNOWN_IMAGE_TAGS[repo_base]
+    app_name = _slugify(parsed.get("app_name") or repo_base or "app")
+    return {
+        "namespace": parsed.get("namespace") or os.getenv("K8S_NAMESPACE", "default"),
+        "image_tag": tag,
+        "apps": [
+            {
+                "name": app_name,
+                "role": "generic",
+                "path": "",
+                "image": f"{repo}:{tag}",
+                "container_port": 80,
+                "service_port": 80,
+                "env": [],
+                "build": False,
+                "build_args": {},
+                "dockerfile": None,
+                "release": app_name,
+                "replicas": int(parsed.get("replicas", 1) or 1),
+            }
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Node: parse_intent
+# ---------------------------------------------------------------------------
+
+
 def parse_intent(state: AgentState) -> dict[str, Any]:
-    intent = state.get("user_intent", "").strip()
-    if not intent:
+    intent = (state.get("user_intent") or "").strip()
+    run_id = state.get("run_id") or _now_iso()
+
+    if not intent and not state.get("deploy_plan"):
+        parsed = _rule_based_parse("deploy nginx")
+        plan = _image_mode_plan(parsed, run_id)
         return {
-            "parsed_intent": _rule_based_parse("deploy nginx"),
+            "parsed_intent": parsed,
+            "deploy_mode": "image",
+            "deploy_plan": plan,
             "stages": (state.get("stages") or [])
             + [_stage("parse_intent", "ok", "empty intent; defaulted to nginx")],
+        }
+
+    # If main.py already injected a deploy_plan (e.g. via --manifest), trust it.
+    if state.get("deploy_plan"):
+        plan = state["deploy_plan"]
+        return {
+            "parsed_intent": state.get("parsed_intent")
+            or {"deploy_mode": "stack", "action": "deploy"},
+            "deploy_mode": "stack",
+            "deploy_plan": plan,
+            "stages": (state.get("stages") or [])
+            + [_stage("parse_intent", "ok", f"stack via manifest ({len(plan.get('apps', []))} app(s))")],
         }
 
     parsed: dict[str, Any] | None = None
@@ -181,7 +343,6 @@ def parse_intent(state: AgentState) -> dict[str, Any]:
                 ]
             )
             raw = (resp.content if hasattr(resp, "content") else str(resp)).strip()
-            # strip code fences if the model added them anyway
             raw = re.sub(r"^```(?:json)?", "", raw).rstrip("`").strip()
             parsed = json.loads(raw)
         except Exception:
@@ -190,17 +351,119 @@ def parse_intent(state: AgentState) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         parsed = _rule_based_parse(intent)
 
-    parsed.setdefault("namespace", os.getenv("K8S_NAMESPACE", "default"))
-    parsed["app_name"] = _slugify(str(parsed.get("app_name", "app")))
-    parsed.setdefault("replicas", 1)
-    parsed.setdefault("image_tag", "latest")
-    parsed["release"] = parsed["app_name"]
+    mode = (parsed.get("deploy_mode") or "image").lower()
+    if mode not in ("image", "stack"):
+        mode = "image"
+
+    if mode == "image":
+        parsed["app_name"] = _slugify(parsed.get("app_name") or "app")
+        parsed.setdefault("namespace", os.getenv("K8S_NAMESPACE", "default"))
+        parsed.setdefault("replicas", 1)
+        parsed.setdefault("image_repo", "nginx")
+        parsed.setdefault("image_tag", "latest")
+        repo_base = str(parsed["image_repo"]).split("/")[-1]
+        if parsed.get("image_tag") in ("latest", "") and repo_base in _KNOWN_IMAGE_TAGS:
+            parsed["image_tag"] = _KNOWN_IMAGE_TAGS[repo_base]
+        parsed["release"] = parsed["app_name"]
+        plan = _image_mode_plan(parsed, run_id)
+        detail = (
+            f"image mode app={parsed['app_name']} image={parsed['image_repo']}:{parsed['image_tag']}"
+        )
+    else:
+        parsed.setdefault("namespace", os.getenv("K8S_NAMESPACE", "iac-copilot-apps"))
+        # Plan stays empty here; discover_and_plan will fill it.
+        plan = {}
+        detail = "stack mode (will discover apps)"
 
     return {
         "parsed_intent": parsed,
-        "stages": (state.get("stages") or [])
-        + [_stage("parse_intent", "ok", f"app={parsed['app_name']} image={parsed['image_repo']}:{parsed['image_tag']}")],
+        "deploy_mode": mode,
+        "deploy_plan": plan,
+        "stages": (state.get("stages") or []) + [_stage("parse_intent", "ok", detail)],
     }
+
+
+# ---------------------------------------------------------------------------
+# Node: discover_and_plan (stack mode only)
+# ---------------------------------------------------------------------------
+
+
+def discover_and_plan(state: AgentState) -> dict[str, Any]:
+    stages = list(state.get("stages") or [])
+    pi = state.get("parsed_intent") or {}
+    plan = dict(state.get("deploy_plan") or {})
+    run_id = state.get("run_id") or "dev"
+    image_tag = (plan.get("image_tag") or run_id or "dev").replace(":", "-")
+
+    # Already finalized (e.g. main.py loaded manifest).
+    if plan.get("apps"):
+        try:
+            specs = [_app_dict_to_spec(a) for a in plan["apps"]]
+            namespace = plan.get("namespace") or pi.get("namespace") or "iac-copilot-apps"
+            final = finalize_plan(specs, namespace=namespace, image_tag=image_tag)
+            stages.append(_stage("discover_and_plan", "ok", f"{len(final['apps'])} app(s)"))
+            return {"deploy_plan": final, "stages": stages}
+        except Exception as e:
+            stages.append(_stage("discover_and_plan", "fail", f"finalize error: {e}"))
+            return {"stages": stages}
+
+    namespace = pi.get("namespace") or "iac-copilot-apps"
+    specs: list[AppSpec] = []
+
+    manifest = pi.get("manifest_path")
+    if manifest:
+        try:
+            ns, specs = discover_from_manifest(manifest)
+            namespace = ns or namespace
+        except Exception as e:
+            stages.append(_stage("discover_and_plan", "fail", f"manifest load failed: {e}"))
+            return {"stages": stages}
+    else:
+        for entry in pi.get("apps") or []:
+            if not isinstance(entry, dict) or not entry.get("path"):
+                continue
+            try:
+                specs.append(
+                    discover_app(
+                        entry["path"],
+                        name=entry.get("name"),
+                        role=entry.get("role"),
+                        overrides=entry,
+                    )
+                )
+            except Exception as e:
+                stages.append(
+                    _stage("discover_and_plan", "fail", f"discover {entry.get('name')}: {e}")
+                )
+                return {"stages": stages}
+
+    if not specs:
+        stages.append(_stage("discover_and_plan", "fail", "no apps to deploy"))
+        return {"stages": stages}
+
+    final = finalize_plan(specs, namespace=namespace, image_tag=image_tag)
+    summary = ", ".join(
+        f"{a['name']}({a['role']}:{a['container_port']})" for a in final["apps"]
+    )
+    stages.append(_stage("discover_and_plan", "ok", summary))
+    return {"deploy_plan": final, "stages": stages}
+
+
+def _app_dict_to_spec(d: dict[str, Any]) -> AppSpec:
+    spec = AppSpec(
+        name=d["name"],
+        role=d.get("role", "generic"),
+        path=d.get("path", ""),
+        image=d.get("image", ""),
+        container_port=int(d.get("container_port", 80)),
+        service_port=int(d.get("service_port", d.get("container_port", 80))),
+        env=list(d.get("env") or []),
+        build=bool(d.get("build", True)),
+        build_args=dict(d.get("build_args") or {}),
+        dockerfile=d.get("dockerfile"),
+    )
+    spec.release = d.get("release") or d["name"]
+    return spec
 
 
 # ---------------------------------------------------------------------------
@@ -210,13 +473,18 @@ def parse_intent(state: AgentState) -> dict[str, Any]:
 
 def retrieve_docs(state: AgentState) -> dict[str, Any]:
     retriever = Retriever(top_k=4)
-    query_parts = [state.get("user_intent", "")]
     pi = state.get("parsed_intent") or {}
-    if pi:
-        query_parts.append(f"helm deployment {pi.get('app_name', '')}")
-        query_parts.append("kind kubernetes terraform")
-    query = " ".join(p for p in query_parts if p)
-
+    plan = state.get("deploy_plan") or {}
+    parts = [state.get("user_intent", "")]
+    apps = plan.get("apps") or []
+    if apps:
+        roles = " ".join(a.get("role", "") for a in apps)
+        names = " ".join(a.get("name", "") for a in apps)
+        parts.append(f"helm deployment {names} {roles}")
+    elif pi.get("app_name"):
+        parts.append(f"helm deployment {pi['app_name']}")
+    parts.append("kind kubernetes terraform")
+    query = " ".join(p for p in parts if p)
     hits = retriever.search(query)
     docs = [h.to_dict() for h in hits]
     return {
@@ -227,7 +495,7 @@ def retrieve_docs(state: AgentState) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Node: ensure_cluster (terraform fmt/validate/init/plan/apply)
+# Node: ensure_cluster
 # ---------------------------------------------------------------------------
 
 
@@ -236,12 +504,15 @@ def ensure_cluster(state: AgentState) -> dict[str, Any]:
     stages = list(state.get("stages") or [])
     cwd = str(TERRAFORM_DIR)
 
-    # We treat fmt as advisory: warn but don't block.
     r_fmt = tf_fmt(cwd)
     logs.append(_log_entry("terraform fmt", r_fmt))
 
-    r_validate_pre = None
     r_init = tf_init(cwd)
+    if not r_init.ok and any(
+        s in (r_init.stderr or "").lower()
+        for s in ("deadline exceeded", "failed to install provider", "try again later")
+    ):
+        r_init = tf_init(cwd)
     logs.append(_log_entry("terraform init", r_init))
     if not r_init.ok:
         stages.append(_stage("ensure_cluster", "fail", "terraform init failed"))
@@ -285,7 +556,6 @@ def ensure_cluster(state: AgentState) -> dict[str, Any]:
             "terraform_dir": cwd,
         }
 
-    # Best-effort: switch kubectl context to the kind cluster we just made.
     cluster_name = os.getenv("KIND_CLUSTER_NAME", "iac-copilot")
     r_ctx = kubectl_set_context(f"kind-{cluster_name}")
     logs.append(_log_entry("kubectl use-context", r_ctx))
@@ -303,27 +573,105 @@ def ensure_cluster(state: AgentState) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Node: validate_helm (lint + template + kubectl dry-run)
+# Node: build_images (stack mode)
+# ---------------------------------------------------------------------------
+
+
+def build_images(state: AgentState) -> dict[str, Any]:
+    logs = list(state.get("command_logs") or [])
+    stages = list(state.get("stages") or [])
+    plan = dict(state.get("deploy_plan") or {})
+    apps = list(plan.get("apps") or [])
+    results: list[dict[str, Any]] = []
+    cluster_name = os.getenv("KIND_CLUSTER_NAME", "iac-copilot")
+    cluster_ok = state.get("terraform_status") == "ok"
+
+    buildable = [a for a in apps if a.get("build") and a.get("path")]
+    if not buildable:
+        stages.append(_stage("build_images", "skipped", "no apps require build"))
+        return {"build_status": "skipped", "stages": stages}
+
+    any_fail = False
+    for app in buildable:
+        app_path = Path(app["path"]).resolve()
+        if not app_path.is_dir():
+            any_fail = True
+            results.append(
+                {"name": app["name"], "image": app["image"], "built": False, "loaded": False, "error": f"path missing: {app_path}"}
+            )
+            continue
+
+        dockerfile = app.get("dockerfile")
+        if not dockerfile:
+            df_path = ensure_dockerfile(app_path, app.get("role", "generic"))
+            dockerfile = str(df_path) if df_path else None
+            if df_path:
+                app["dockerfile"] = str(df_path)
+
+        if not dockerfile:
+            any_fail = True
+            results.append(
+                {"name": app["name"], "image": app["image"], "built": False, "loaded": False, "error": "no Dockerfile and no template for role"}
+            )
+            continue
+
+        r_build = docker_build(
+            context=str(app_path),
+            tag=app["image"],
+            dockerfile=dockerfile,
+            build_args=dict(app.get("build_args") or {}),
+        )
+        logs.append(_log_entry(f"docker build {app['name']}", r_build))
+        if not r_build.ok:
+            any_fail = True
+            results.append(
+                {"name": app["name"], "image": app["image"], "built": False, "loaded": False, "error": "docker build failed"}
+            )
+            continue
+
+        loaded = False
+        if cluster_ok:
+            r_load = kind_load_image(app["image"], cluster_name)
+            logs.append(_log_entry(f"kind load {app['name']}", r_load))
+            loaded = r_load.ok
+            if not r_load.ok:
+                any_fail = True
+                results.append(
+                    {"name": app["name"], "image": app["image"], "built": True, "loaded": False, "error": "kind load failed"}
+                )
+                continue
+
+        results.append(
+            {"name": app["name"], "image": app["image"], "built": True, "loaded": loaded, "error": None}
+        )
+
+    plan["apps"] = apps
+    status = "fail" if any_fail else "ok"
+    detail = f"built {sum(1 for r in results if r['built'])}/{len(buildable)}"
+    stages.append(_stage("build_images", status, detail))
+    return {
+        "command_logs": logs,
+        "stages": stages,
+        "build_status": status,
+        "build_results": results,
+        "deploy_plan": plan,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Node: validate_helm
 # ---------------------------------------------------------------------------
 
 
 def validate_helm(state: AgentState) -> dict[str, Any]:
     logs = list(state.get("command_logs") or [])
     stages = list(state.get("stages") or [])
-    pi = state.get("parsed_intent") or {}
-    release = pi.get("release") or pi.get("app_name") or "app"
-    namespace = pi.get("namespace", "default")
-    values = {
-        "image.repository": pi.get("image_repo", "nginx"),
-        "image.tag": pi.get("image_tag", "1.27"),
-        "fullnameOverride": pi.get("app_name", "app"),
-        "replicaCount": str(pi.get("replicas", 1)),
-    }
+    plan = state.get("deploy_plan") or {}
+    apps = plan.get("apps") or []
+    namespace = plan.get("namespace") or "default"
 
-    r_lint = helm_lint(str(CHART_DIR))
-    logs.append(_log_entry("helm lint", r_lint))
-    if not r_lint.ok:
-        stages.append(_stage("validate_helm", "fail", "helm lint failed"))
+    if not apps:
+        stages.append(_stage("validate_helm", "fail", "no apps in deploy_plan"))
         return {
             "command_logs": logs,
             "stages": stages,
@@ -332,39 +680,60 @@ def validate_helm(state: AgentState) -> dict[str, Any]:
             "chart_path": str(CHART_DIR),
         }
 
-    r_tpl = helm_template(release, str(CHART_DIR), namespace=namespace, values=values)
-    logs.append(_log_entry("helm template", r_tpl))
-    if not r_tpl.ok:
-        stages.append(_stage("validate_helm", "fail", "helm template failed"))
-        return {
-            "command_logs": logs,
-            "stages": stages,
-            "helm_status": "fail",
-            "dry_run_status": "skipped",
-            "chart_path": str(CHART_DIR),
-        }
+    tmp_dir = _run_tmp_dir(state)
+    cluster_ready = state.get("terraform_status") == "ok" and kubectl_cluster_reachable()
+    helm_ok = True
+    dry_ok = True
+    dry_ran = False
+    rendered_all = ""
 
-    rendered = r_tpl.stdout
-    r_dry = kubectl_apply_dry_run(rendered, namespace=namespace, from_stdin=True)
-    logs.append(_log_entry("kubectl apply --dry-run", r_dry))
+    for app in apps:
+        values_file = _write_values_file(tmp_dir, app)
 
-    helm_ok = r_lint.ok and r_tpl.ok
-    dry_ok = r_dry.ok
+        r_lint = helm_lint(str(CHART_DIR))
+        logs.append(_log_entry(f"helm lint {app['name']}", r_lint))
+        if not r_lint.ok:
+            helm_ok = False
+            continue
+
+        r_tpl = helm_template(
+            release=app["release"],
+            chart_path=str(CHART_DIR),
+            namespace=namespace,
+            values_files=[str(values_file)],
+        )
+        logs.append(_log_entry(f"helm template {app['name']}", r_tpl))
+        if not r_tpl.ok:
+            helm_ok = False
+            continue
+
+        rendered_all += r_tpl.stdout + "\n---\n"
+
+        if cluster_ready:
+            r_dry = kubectl_apply_dry_run(
+                r_tpl.stdout, namespace=namespace, from_stdin=True
+            )
+            logs.append(_log_entry(f"kubectl apply --dry-run {app['name']}", r_dry))
+            dry_ran = True
+            if not r_dry.ok:
+                dry_ok = False
+
+    dry_status = "ok" if (dry_ran and dry_ok) else ("skipped" if not dry_ran else "fail")
+    validate_ok = helm_ok and dry_status in ("ok", "skipped")
     stages.append(
         _stage(
             "validate_helm",
-            "ok" if (helm_ok and dry_ok) else "fail",
-            f"lint={'ok' if r_lint.ok else 'fail'} template={'ok' if r_tpl.ok else 'fail'} dryrun={'ok' if dry_ok else 'fail'}",
+            "ok" if validate_ok else "fail",
+            f"apps={len(apps)} helm={'ok' if helm_ok else 'fail'} dryrun={dry_status}",
         )
     )
-
     return {
         "command_logs": logs,
         "stages": stages,
         "helm_status": "ok" if helm_ok else "fail",
-        "dry_run_status": "ok" if dry_ok else "fail",
+        "dry_run_status": dry_status,
         "chart_path": str(CHART_DIR),
-        "rendered_manifests": rendered,
+        "rendered_manifests": rendered_all,
     }
 
 
@@ -376,74 +745,93 @@ def validate_helm(state: AgentState) -> dict[str, Any]:
 def deploy_helm(state: AgentState) -> dict[str, Any]:
     logs = list(state.get("command_logs") or [])
     stages = list(state.get("stages") or [])
-    pi = state.get("parsed_intent") or {}
-    release = pi.get("release") or pi.get("app_name") or "app"
-    namespace = pi.get("namespace", "default")
-    values = {
-        "image.repository": pi.get("image_repo", "nginx"),
-        "image.tag": pi.get("image_tag", "1.27"),
-        "fullnameOverride": pi.get("app_name", "app"),
-        "replicaCount": str(pi.get("replicas", 1)),
-    }
+    plan = state.get("deploy_plan") or {}
+    apps = plan.get("apps") or []
+    namespace = plan.get("namespace") or "default"
 
-    # Don't try to deploy if the earlier validation gates failed.
-    if state.get("helm_status") != "ok" or state.get("dry_run_status") != "ok":
-        stages.append(_stage("deploy_helm", "skipped", "validation gates not green"))
+    if state.get("terraform_status") != "ok":
+        stages.append(_stage("deploy_helm", "skipped", "cluster not provisioned"))
+        return {"command_logs": logs, "stages": stages, "deploy_status": "skipped"}
+    if state.get("helm_status") != "ok":
+        stages.append(_stage("deploy_helm", "skipped", "helm validation failed"))
+        return {"command_logs": logs, "stages": stages, "deploy_status": "skipped"}
+    if state.get("dry_run_status") == "fail":
+        stages.append(_stage("deploy_helm", "skipped", "kubectl dry-run failed"))
+        return {"command_logs": logs, "stages": stages, "deploy_status": "skipped"}
+    build_status = state.get("build_status")
+    if build_status == "fail":
+        stages.append(_stage("deploy_helm", "skipped", "image build failed"))
         return {"command_logs": logs, "stages": stages, "deploy_status": "skipped"}
 
-    r_install = helm_upgrade_install(
-        release=release,
-        chart_path=str(CHART_DIR),
-        namespace=namespace,
-        values=values,
-        create_namespace=True,
-        wait=True,
-        timeout="180s",
-    )
-    logs.append(_log_entry("helm upgrade --install", r_install))
+    tmp_dir = _run_tmp_dir(state)
+    any_fail = False
+    deployed: list[str] = []
+    for app in apps:
+        values_file = _write_values_file(tmp_dir, app)
+        r_install = helm_upgrade_install(
+            release=app["release"],
+            chart_path=str(CHART_DIR),
+            namespace=namespace,
+            values_files=[str(values_file)],
+            create_namespace=True,
+            wait=True,
+            timeout="180s",
+        )
+        logs.append(_log_entry(f"helm upgrade --install {app['name']}", r_install))
+        if r_install.ok:
+            deployed.append(app["name"])
+        else:
+            any_fail = True
 
-    status = "ok" if r_install.ok else "fail"
-    stages.append(_stage("deploy_helm", status, f"release={release} ns={namespace}"))
+    status = "fail" if any_fail else "ok"
+    detail = f"deployed=[{', '.join(deployed)}] ns={namespace}"
+    stages.append(_stage("deploy_helm", status, detail))
     return {"command_logs": logs, "stages": stages, "deploy_status": status}
 
 
 # ---------------------------------------------------------------------------
-# Node: validate_k8s (health checks)
+# Node: validate_k8s
 # ---------------------------------------------------------------------------
 
 
 def validate_k8s(state: AgentState) -> dict[str, Any]:
     logs = list(state.get("command_logs") or [])
     stages = list(state.get("stages") or [])
-    pi = state.get("parsed_intent") or {}
-    name = pi.get("app_name", "app")
-    namespace = pi.get("namespace", "default")
-    selector = f"app.kubernetes.io/name=sample-app,app.kubernetes.io/instance={pi.get('release', name)}"
+    plan = state.get("deploy_plan") or {}
+    apps = plan.get("apps") or []
+    namespace = plan.get("namespace") or "default"
 
     if state.get("deploy_status") != "ok":
         stages.append(_stage("validate_k8s", "skipped", "deploy did not succeed"))
         return {"command_logs": logs, "stages": stages, "health_status": "skipped"}
 
-    r_pods = kubectl_get_pods(namespace=namespace, selector=selector)
-    logs.append(_log_entry("kubectl get pods", r_pods))
+    any_fail = False
+    for app in apps:
+        name = app["name"]
+        selector = f"app.kubernetes.io/name=sample-app,app.kubernetes.io/instance={app['release']}"
 
-    r_rollout = kubectl_rollout_status(
-        resource="deployment", name=name, namespace=namespace, timeout="120s"
-    )
-    logs.append(_log_entry("kubectl rollout status", r_rollout))
+        r_pods = kubectl_get_pods(namespace=namespace, selector=selector)
+        logs.append(_log_entry(f"kubectl get pods {name}", r_pods))
 
-    r_svc = kubectl_get_service(name=name, namespace=namespace)
-    logs.append(_log_entry("kubectl get service", r_svc))
+        r_rollout = kubectl_rollout_status(
+            resource="deployment", name=name, namespace=namespace, timeout="120s"
+        )
+        logs.append(_log_entry(f"kubectl rollout status {name}", r_rollout))
 
-    r_ep = kubectl_get_endpoints(name=name, namespace=namespace)
-    logs.append(_log_entry("kubectl get endpoints", r_ep))
+        r_svc = kubectl_get_service(name=name, namespace=namespace)
+        logs.append(_log_entry(f"kubectl get service {name}", r_svc))
 
-    healthy = r_pods.ok and r_rollout.ok and r_svc.ok and r_ep.ok
-    if healthy and "<none>" in (r_ep.stdout or ""):
-        healthy = False
+        r_ep = kubectl_get_endpoints(name=name, namespace=namespace)
+        logs.append(_log_entry(f"kubectl get endpoints {name}", r_ep))
 
-    status = "ok" if healthy else "fail"
-    stages.append(_stage("validate_k8s", status, f"rollout={'ok' if r_rollout.ok else 'fail'}"))
+        healthy = r_pods.ok and r_rollout.ok and r_svc.ok and r_ep.ok
+        if healthy and "<none>" in (r_ep.stdout or ""):
+            healthy = False
+        if not healthy:
+            any_fail = True
+
+    status = "fail" if any_fail else "ok"
+    stages.append(_stage("validate_k8s", status, f"apps={len(apps)}"))
     return {"command_logs": logs, "stages": stages, "health_status": status}
 
 
@@ -456,10 +844,7 @@ def evaluate(state: AgentState) -> dict[str, Any]:
     report = build_eval_report(dict(state))
     stages = list(state.get("stages") or [])
     stages.append(_stage("evaluate", "ok", report.summary))
-    return {
-        "eval_results": report.model_dump(),
-        "stages": stages,
-    }
+    return {"eval_results": report.model_dump(), "stages": stages}
 
 
 # ---------------------------------------------------------------------------
@@ -468,49 +853,68 @@ def evaluate(state: AgentState) -> dict[str, Any]:
 
 
 def _heuristic_summary(state: AgentState) -> str:
-    pi = state.get("parsed_intent") or {}
+    plan = state.get("deploy_plan") or {}
+    apps = plan.get("apps") or []
     eval_res = state.get("eval_results") or {}
     checks = eval_res.get("checks") or []
     passed = [c["name"] for c in checks if c.get("passed")]
     failed = [c["name"] for c in checks if not c.get("passed")]
 
     lines: list[str] = []
+    mode = state.get("deploy_mode", "image")
+    if mode == "stack":
+        lines.append(
+            f"Stack deploy ({len(apps)} app(s)) to ns={plan.get('namespace', '?')}: "
+            + ", ".join(f"{a['name']}({a.get('role', '?')})" for a in apps)
+        )
+    else:
+        a = apps[0] if apps else {}
+        lines.append(
+            f"Image deploy app={a.get('name', '?')} image={a.get('image', '?')} ns={plan.get('namespace', '?')}"
+        )
     lines.append(
-        f"Intent: {state.get('user_intent', '?')} -> app={pi.get('app_name', '?')} "
-        f"image={pi.get('image_repo', '?')}:{pi.get('image_tag', '?')} ns={pi.get('namespace', '?')}"
+        f"Stages: terraform={state.get('terraform_status', '-')} build={state.get('build_status', '-')} "
+        f"helm={state.get('helm_status', '-')} dry_run={state.get('dry_run_status', '-')} "
+        f"deploy={state.get('deploy_status', '-')} health={state.get('health_status', '-')}"
     )
-    lines.append(f"Stages: terraform={state.get('terraform_status', '?')} helm={state.get('helm_status', '?')} "
-                 f"dry_run={state.get('dry_run_status', '?')} deploy={state.get('deploy_status', '?')} "
-                 f"health={state.get('health_status', '?')}")
     lines.append(f"Eval: {len(passed)}/{len(checks)} checks passed.")
     if failed:
         lines.append(f"Failed checks: {', '.join(failed)}")
-        lines.append("Next: read the stderr_tail of the failing command in runs/<id>.json and re-run.")
+        lines.append("Next: read stderr_tail of failing commands in runs/<id>.json.")
+    elif mode == "stack":
+        web = next((a for a in apps if a.get("role") == "web"), None)
+        if web:
+            lines.append(
+                f"Try: kubectl -n {plan.get('namespace', 'default')} port-forward svc/{web['name']} 8080:{web['service_port']}"
+            )
     else:
-        lines.append(f"Try: kubectl -n {pi.get('namespace', 'default')} port-forward svc/{pi.get('app_name', 'app')} 8080:80")
+        a = apps[0] if apps else {}
+        lines.append(
+            f"Try: kubectl -n {plan.get('namespace', 'default')} port-forward svc/{a.get('name', 'app')} 8080:80"
+        )
     return "\n".join(lines)
 
 
 def summarize(state: AgentState) -> dict[str, Any]:
     summary = _heuristic_summary(state)
-
     llm = _llm_client()
     if llm is not None:
         try:
             from langchain_core.messages import HumanMessage, SystemMessage
 
-            # Send a compact slice of state, not the whole log volume.
             record = {
                 "user_intent": state.get("user_intent"),
-                "parsed_intent": state.get("parsed_intent"),
+                "deploy_mode": state.get("deploy_mode"),
+                "deploy_plan": state.get("deploy_plan"),
                 "stages": state.get("stages"),
                 "eval_results": state.get("eval_results"),
-                "command_logs_tail": (state.get("command_logs") or [])[-6:],
+                "build_results": state.get("build_results"),
+                "command_logs_tail": (state.get("command_logs") or [])[-8:],
             }
             resp = llm.invoke(
                 [
                     SystemMessage(content=SUMMARY_SYSTEM),
-                    HumanMessage(content=SUMMARY_USER.format(record_json=json.dumps(record))),
+                    HumanMessage(content=SUMMARY_USER.format(record_json=json.dumps(record, default=str))),
                 ]
             )
             text = (resp.content if hasattr(resp, "content") else str(resp)).strip()
@@ -521,8 +925,4 @@ def summarize(state: AgentState) -> dict[str, Any]:
 
     stages = list(state.get("stages") or [])
     stages.append(_stage("summarize", "ok"))
-    return {
-        "final_summary": summary,
-        "stages": stages,
-        "finished_at": _now_iso(),
-    }
+    return {"final_summary": summary, "stages": stages, "finished_at": _now_iso()}
