@@ -1,0 +1,21 @@
+# Core LangGraph / LangChain stack
+langgraph>=0.2.40
+langchain>=0.3.7
+langchain-core>=0.3.15
+langchain-community>=0.3.5
+langchain-openai>=0.2.5
+
+# LLM provider
+openai>=1.54.0
+
+# RAG / embeddings
+faiss-cpu>=1.8.0
+tiktoken>=0.8.0
+
+# Schemas / config
+pydantic>=2.9.0
+python-dotenv>=1.0.1
+
+# CLI / pretty output
+rich>=13.9.0
+typer>=0.12.5

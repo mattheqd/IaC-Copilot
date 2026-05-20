@@ -1,0 +1,28 @@
+# Default values for sample-app.
+# The agent overrides image.repository / image.tag / fullnameOverride at deploy time.
+
+replicaCount: 1
+
+image:
+  repository: nginx
+  tag: "1.27"
+  pullPolicy: IfNotPresent
+
+# Optional override for the rendered resource names. The agent sets this to the
+# normalized app name (e.g. "nginx").
+fullnameOverride: ""
+
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 80
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 250m
+    memory: 256Mi
+
+containerPort: 80
