@@ -1,0 +1,8 @@
+# dev policy — permissive. Quick iteration; warnings only.
+environment: dev
+allow_latest_tag: true
+require_resource_limits: false
+require_readiness_probe: false
+require_approval: false
+forbid_destroy: false
+forbidden_namespaces: []

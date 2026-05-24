@@ -48,11 +48,18 @@ from tools.kubectl import (
 from tools.shell import CommandResult
 from tools.terraform import tf_apply, tf_fmt, tf_init, tf_plan, tf_validate
 
+from . import artifacts as artifacts_mod
+from .commands_preview import build_command_list, render_commands_preview_md
 from .discovery import (
     AppSpec,
     discover_app,
     discover_from_manifest,
     finalize_plan,
+)
+from .policy import (
+    load_policy,
+    report_blocks_deploy,
+    run_policy_checks,
 )
 from .prompts import (
     INTENT_PARSER_SYSTEM,
@@ -60,7 +67,9 @@ from .prompts import (
     SUMMARY_SYSTEM,
     SUMMARY_USER,
 )
+from .risk import maybe_llm_polish, render_risk_summary_md, score_risk
 from .state import AgentState
+from .values_builder import build_values, write_values_file
 
 # ---------------------------------------------------------------------------
 # Paths / constants
@@ -142,28 +151,25 @@ def _run_tmp_dir(state: AgentState) -> Path:
     return p
 
 
-def _write_values_file(tmp_dir: Path, app: dict) -> Path:
+def _write_values_file(tmp_dir: Path, app: dict, *, environment: str = "dev") -> Path:
     """Render per-app values.yaml that the chart consumes via ``-f``."""
-    repo, tag = split_image_ref(app["image"])
-    values = {
-        "replicaCount": int(app.get("replicas", 1) or 1),
-        "image": {"repository": repo, "tag": tag, "pullPolicy": "IfNotPresent"},
-        "fullnameOverride": app["name"],
-        "service": {
-            "type": "ClusterIP",
-            "port": int(app["service_port"]),
-            "targetPort": int(app["container_port"]),
-        },
-        "containerPort": int(app["container_port"]),
-        "env": app.get("env") or [],
-    }
+    values = build_values(app, environment=environment)
     path = tmp_dir / f"values-{app['name']}.yaml"
     if yaml is not None:
         path.write_text(yaml.safe_dump(values, sort_keys=False), encoding="utf-8")
     else:
-        # Fallback: JSON is valid YAML.
         path.write_text(json.dumps(values), encoding="utf-8")
     return path
+
+
+def _values_file_for(state: AgentState, app: dict, tmp_dir: Path) -> Path:
+    """Use the plan-generated values file when present; otherwise render a
+    fresh one into the run-temp dir."""
+    pre = (state.get("values_files_by_app") or {}).get(app["name"])
+    if pre and Path(pre).exists():
+        return Path(pre)
+    env = state.get("environment") or "dev"
+    return _write_values_file(tmp_dir, app, environment=env)
 
 
 # ---------------------------------------------------------------------------
@@ -688,7 +694,7 @@ def validate_helm(state: AgentState) -> dict[str, Any]:
     rendered_all = ""
 
     for app in apps:
-        values_file = _write_values_file(tmp_dir, app)
+        values_file = _values_file_for(state, app, tmp_dir)
 
         r_lint = helm_lint(str(CHART_DIR))
         logs.append(_log_entry(f"helm lint {app['name']}", r_lint))
@@ -767,7 +773,7 @@ def deploy_helm(state: AgentState) -> dict[str, Any]:
     any_fail = False
     deployed: list[str] = []
     for app in apps:
-        values_file = _write_values_file(tmp_dir, app)
+        values_file = _values_file_for(state, app, tmp_dir)
         r_install = helm_upgrade_install(
             release=app["release"],
             chart_path=str(CHART_DIR),
@@ -926,3 +932,299 @@ def summarize(state: AgentState) -> dict[str, Any]:
     stages = list(state.get("stages") or [])
     stages.append(_stage("summarize", "ok"))
     return {"final_summary": summary, "stages": stages, "finished_at": _now_iso()}
+
+
+# ---------------------------------------------------------------------------
+# v3: plan-mode nodes
+# ---------------------------------------------------------------------------
+
+
+def generate_values_artifacts(state: AgentState) -> dict[str, Any]:
+    """Write per-app values files into ``generated/<run_id>/values/``."""
+    stages = list(state.get("stages") or [])
+    run_id = state.get("run_id") or "run"
+    plan = state.get("deploy_plan") or {}
+    apps = plan.get("apps") or []
+    environment = state.get("environment") or "dev"
+
+    if not apps:
+        stages.append(_stage("generate_values_artifacts", "fail", "no apps in deploy_plan"))
+        return {"stages": stages}
+
+    art_dir = artifacts_mod.ensure_artifact_dir(run_id)
+    values_dir = art_dir / "values"
+    values_by_app_path: dict[str, str] = {}
+    for app in apps:
+        p = write_values_file(values_dir, app, environment=environment)
+        values_by_app_path[app["name"]] = str(p)
+
+    stages.append(
+        _stage(
+            "generate_values_artifacts",
+            "ok",
+            f"{len(values_by_app_path)} values file(s) -> {artifacts_mod.relpath(values_dir)}",
+        )
+    )
+    return {
+        "stages": stages,
+        "artifact_dir": str(art_dir),
+        "values_files_by_app": values_by_app_path,
+    }
+
+
+def policy_check(state: AgentState) -> dict[str, Any]:
+    """Run the deterministic policy checker against the plan + values."""
+    stages = list(state.get("stages") or [])
+    plan = state.get("deploy_plan") or {}
+    environment = state.get("environment") or "dev"
+    approval_granted = bool(state.get("approval_granted"))
+
+    values_by_app: dict[str, dict[str, Any]] = {}
+    for app in plan.get("apps") or []:
+        values_by_app[app["name"]] = build_values(app, environment=environment)
+
+    report = run_policy_checks(
+        plan,
+        environment=environment,
+        values_by_app=values_by_app,
+        approval_granted=approval_granted,
+    )
+
+    blocked = report_blocks_deploy(report)
+    detail = f"status={report['status']} (blocks_deploy={blocked})"
+    status = "ok" if report["status"] != "fail" else "fail"
+    stages.append(_stage("policy_check", status, detail))
+
+    policy_obj = report.get("policy") or {}
+    return {
+        "stages": stages,
+        "policy_report": report,
+        "approval_required": bool(policy_obj.get("require_approval")),
+    }
+
+
+def risk_summary(state: AgentState) -> dict[str, Any]:
+    """Score risk and render ``risk_summary.md`` (in memory only)."""
+    stages = list(state.get("stages") or [])
+    plan = state.get("deploy_plan") or {}
+    report = state.get("policy_report") or {"checks": [], "status": "pass"}
+    deploy_mode = state.get("deploy_mode") or "image"
+    environment = state.get("environment") or "dev"
+    run_id = state.get("run_id") or "run"
+
+    level = score_risk(plan, report)
+    blocked = report_blocks_deploy(report)
+    plan_file_rel = f"generated/{run_id}/deployment_plan.json"
+    md = render_risk_summary_md(
+        plan=plan,
+        environment=environment,
+        deploy_mode=deploy_mode,
+        policy_report=report,
+        risk_level=level,
+        run_id=run_id,
+        plan_file_rel=plan_file_rel,
+        blocked=blocked,
+    )
+    md = maybe_llm_polish(md)
+
+    stages.append(_stage("risk_summary", "ok", f"level={level}"))
+    return {
+        "stages": stages,
+        "risk_level": level,
+        "risk_summary": md,
+    }
+
+
+def write_plan_artifacts(state: AgentState) -> dict[str, Any]:
+    """Persist all plan artifacts (commands preview, policy report, risk
+    summary, deployment_plan.json) to ``generated/<run_id>/``."""
+    stages = list(state.get("stages") or [])
+    run_id = state.get("run_id") or "run"
+    plan = state.get("deploy_plan") or {}
+    deploy_mode = state.get("deploy_mode") or "image"
+    environment = state.get("environment") or "dev"
+
+    art_dir = Path(state.get("artifact_dir") or artifacts_mod.ensure_artifact_dir(run_id))
+
+    cmds = build_command_list(plan=plan, deploy_mode=deploy_mode, run_id=run_id)
+    cmds_md = render_commands_preview_md(
+        commands=cmds, run_id=run_id, deploy_mode=deploy_mode, environment=environment
+    )
+    cmds_path = artifacts_mod.write_commands_preview(art_dir, cmds_md)
+
+    policy_path = artifacts_mod.write_policy_report(art_dir, state.get("policy_report") or {})
+    risk_path = artifacts_mod.write_risk_summary(art_dir, state.get("risk_summary") or "")
+
+    values_files_by_app = {
+        name: Path(p) for name, p in (state.get("values_files_by_app") or {}).items()
+    }
+    plan_path = artifacts_mod.write_deployment_plan(
+        run_id=run_id,
+        operation_mode=state.get("operation_mode") or "plan",
+        environment=environment,
+        deploy_mode=deploy_mode,
+        plan=plan,
+        values_files=values_files_by_app,
+        policy_report_path=policy_path,
+        risk_summary_path=risk_path,
+        commands_preview_path=cmds_path,
+        source_manifest=state.get("source_manifest"),
+        requires_approval=bool(state.get("approval_required")),
+        artifact_dir=art_dir,
+    )
+
+    stages.append(
+        _stage("write_plan_artifacts", "ok", f"artifacts at {artifacts_mod.relpath(art_dir)}")
+    )
+
+    blocked = report_blocks_deploy(state.get("policy_report") or {})
+    requires_approval = bool(state.get("approval_required"))
+    final_lines = [
+        f"Plan generated at {artifacts_mod.relpath(art_dir)} (env={environment}, risk={state.get('risk_level', '?')})",
+        f"Policy: {state.get('policy_report', {}).get('status', '?').upper()}"
+        + (" — deploy blocked" if blocked else ""),
+        f"Next: python main.py deploy --plan {artifacts_mod.relpath(plan_path)}"
+        + (" --approve" if requires_approval else ""),
+    ]
+
+    return {
+        "stages": stages,
+        "commands_preview": cmds,
+        "plan_file": str(plan_path),
+        "final_summary": "\n".join(final_lines),
+        "finished_at": _now_iso(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# v3: deploy_from_plan helpers
+# ---------------------------------------------------------------------------
+
+
+def load_plan_artifact(state: AgentState) -> dict[str, Any]:
+    """Hydrate state from a previously written ``deployment_plan.json``."""
+    stages = list(state.get("stages") or [])
+    plan_file = state.get("plan_file")
+    if not plan_file:
+        stages.append(_stage("load_plan", "fail", "no plan_file in state"))
+        return {"stages": stages}
+
+    try:
+        data = artifacts_mod.load_deployment_plan(plan_file)
+    except Exception as e:
+        stages.append(_stage("load_plan", "fail", f"{e}"))
+        return {"stages": stages}
+
+    deploy_plan = {
+        "namespace": data["namespace"],
+        "image_tag": (data.get("apps") or [{}])[0].get("image", "").split(":")[-1] or "dev",
+        "apps": data["apps"],
+    }
+    values_map: dict[str, str] = {}
+    for name, rel in (data.get("values_files") or {}).items():
+        resolved = artifacts_mod.resolve_artifact_path(data, rel)
+        if resolved:
+            values_map[name] = str(resolved)
+
+    artifact_dir = artifacts_mod.artifact_dir_for(data["run_id"])
+    stages.append(
+        _stage(
+            "load_plan",
+            "ok",
+            f"loaded {len(data.get('apps') or [])} app(s) from {artifacts_mod.relpath(plan_file)}",
+        )
+    )
+    parsed = {
+        "deploy_mode": data["deploy_mode"],
+        "action": "deploy",
+        "namespace": data["namespace"],
+        "manifest_path": data.get("source_manifest"),
+    }
+    return {
+        "stages": stages,
+        "deploy_plan": deploy_plan,
+        "deploy_mode": data["deploy_mode"],
+        "parsed_intent": parsed,
+        "environment": data.get("environment", state.get("environment") or "dev"),
+        "values_files_by_app": values_map,
+        "artifact_dir": str(artifact_dir),
+        "approval_required": bool(data.get("requires_approval")),
+        "source_manifest": data.get("source_manifest"),
+    }
+
+
+def enforce_approval(state: AgentState) -> dict[str, Any]:
+    """Re-run policy against the loaded plan and gate the deploy.
+
+    The node *always* runs (so we record the gate in stages), but it writes a
+    sentinel into ``state['approval_blocked']`` that downstream nodes check.
+    """
+    stages = list(state.get("stages") or [])
+    plan = state.get("deploy_plan") or {}
+    environment = state.get("environment") or "dev"
+    approval_granted = bool(state.get("approval_granted"))
+
+    values_by_app = {
+        a["name"]: build_values(a, environment=environment) for a in plan.get("apps") or []
+    }
+    report = run_policy_checks(
+        plan,
+        environment=environment,
+        values_by_app=values_by_app,
+        approval_granted=approval_granted,
+    )
+    blocked = report_blocks_deploy(report)
+
+    if blocked:
+        detail = f"policy={report['status']} -> blocked"
+        stages.append(_stage("enforce_approval", "fail", detail))
+        return {
+            "stages": stages,
+            "policy_report": report,
+            "approval_blocked": True,
+            "terraform_status": "skipped",
+            "build_status": "skipped",
+            "helm_status": "skipped",
+            "dry_run_status": "skipped",
+            "deploy_status": "skipped",
+            "health_status": "skipped",
+        }
+
+    stages.append(
+        _stage("enforce_approval", "ok", f"policy={report['status']} approval={'yes' if approval_granted else 'n/a'}")
+    )
+    return {"stages": stages, "policy_report": report, "approval_blocked": False}
+
+
+def write_deploy_report(state: AgentState) -> dict[str, Any]:
+    """Mirror the final eval/summary into the plan's ``generated/<run_id>/``
+    folder so plan + deploy artifacts live side-by-side."""
+    stages = list(state.get("stages") or [])
+    art_dir = state.get("artifact_dir")
+    if not art_dir:
+        run_id = state.get("run_id") or "run"
+        art_dir = str(artifacts_mod.artifact_dir_for(run_id))
+    art_path = Path(art_dir)
+    if not art_path.exists():
+        stages.append(_stage("write_deploy_report", "skipped", "no artifact_dir on disk"))
+        return {"stages": stages}
+
+    report = {
+        "run_id": state.get("run_id"),
+        "operation_mode": state.get("operation_mode"),
+        "environment": state.get("environment"),
+        "deploy_mode": state.get("deploy_mode"),
+        "stages": state.get("stages") or [],
+        "terraform_status": state.get("terraform_status"),
+        "build_status": state.get("build_status"),
+        "helm_status": state.get("helm_status"),
+        "dry_run_status": state.get("dry_run_status"),
+        "deploy_status": state.get("deploy_status"),
+        "health_status": state.get("health_status"),
+        "eval_results": state.get("eval_results"),
+        "final_summary": state.get("final_summary"),
+        "finished_at": state.get("finished_at") or _now_iso(),
+    }
+    path = artifacts_mod.write_eval_report(art_path, report)
+    stages.append(_stage("write_deploy_report", "ok", artifacts_mod.relpath(path)))
+    return {"stages": stages}

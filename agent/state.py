@@ -75,3 +75,42 @@ class AgentState(TypedDict, total=False):
     terraform_dir: str
     rendered_manifests: str
     auto_approve: bool
+
+    # --- v3: plan / approval workflow ----------------------------------
+    operation_mode: str
+    """One of ``deploy`` (legacy direct deploy), ``plan`` (generate artifacts
+    only, no cluster mutation), or ``deploy_from_plan`` (load a previously
+    generated plan and run the pipeline)."""
+
+    environment: str
+    """One of ``dev``, ``staging``, ``prod``. Drives policy + values shape."""
+
+    artifact_dir: str
+    """Absolute path to ``generated/<run_id>/`` for plan mode runs."""
+
+    source_manifest: str | None
+    """Path to the originating ``deploy.yaml``, if any."""
+
+    policy_report: dict[str, Any]
+    """Full policy report dict (see ``agent/policy.py``)."""
+
+    risk_summary: str
+    """Rendered ``risk_summary.md`` body."""
+
+    risk_level: str
+    """``low`` | ``medium`` | ``high`` from deterministic scoring."""
+
+    approval_required: bool
+    approval_granted: bool
+
+    plan_file: str | None
+    """When ``operation_mode == 'deploy_from_plan'``, path to the loaded
+    ``deployment_plan.json``."""
+
+    commands_preview: list[str]
+    """Ordered list of shell commands that would run on deploy."""
+
+    values_files_by_app: dict[str, str]
+    """Map of app name -> absolute path of the per-app values file written
+    by ``generate_values_artifacts``. Reused by validate/deploy nodes so they
+    don't re-render in the temp dir."""

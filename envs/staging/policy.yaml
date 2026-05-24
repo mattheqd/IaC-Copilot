@@ -1,0 +1,10 @@
+# staging policy — pre-prod hygiene. Hard requirements on probes + limits + approval.
+environment: staging
+allow_latest_tag: false
+require_resource_limits: true
+require_readiness_probe: true
+require_approval: true
+forbid_destroy: false
+forbidden_namespaces:
+  - default
+  - kube-system

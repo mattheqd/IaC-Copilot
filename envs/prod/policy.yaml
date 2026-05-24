@@ -1,0 +1,11 @@
+# prod policy — strict. Approval required, no mutable tags, no default namespace,
+# destructive operations explicitly forbidden.
+environment: prod
+allow_latest_tag: false
+require_resource_limits: true
+require_readiness_probe: true
+require_approval: true
+forbid_destroy: true
+forbidden_namespaces:
+  - default
+  - kube-system
